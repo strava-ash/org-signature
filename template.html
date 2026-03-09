@@ -1,170 +1,22 @@
-// Headless, client-only signature insertion for Outlook on the web (no backend).
-// - Fetches template from GitHub Pages
-// - Calls Microsoft Graph directly using Office SSO
-// - Inserts signature at compose-time (messages: setSignatureAsync; appointments: body.setAsync)
-
-/* global Office */
-Office.initialize = () => {};
-
-// ===== Configure your template URL (CHANGE THIS) =====
-const TEMPLATE_URL = "https://your-github-user.github.io/org-signature/template.html";
-
-// This function name must match the FunctionName in your manifest's LaunchEvent.
-async function insert_auto_signature(compose_type, _user_info_unused, eventObj) {
-  try {
-    // 1) Get an Office SSO token (prompts once if needed)
-    const token = await Office.auth.getAccessToken({ allowSignInPrompt: true });
-
-    // 2) Fetch your template from GitHub Pages (always get the latest)
-    const templateResp = await fetch(TEMPLATE_URL, { cache: "no-store" });
-    if (!templateResp.ok) throw new Error(`Template fetch failed: ${templateResp.status}`);
-    const templateHtml = await templateResp.text();
-
-    // 3) Read current user's profile
-    const user = await graphJson(
-      "https://graph.microsoft.com/v1.0/me?$select=displayName,jobTitle,mail,mobilePhone,businessPhones,department,officeLocation,companyName",
-      token
-    );
-
-    // 4) Try to read the user's photo (OK if none)
-    const photoDataUrl = await tryGetPhotoBase64(token); // returns data URL or null
-
-    // 5) Build final HTML by replacing placeholders
-    const finalHtml = buildHtmlFromTemplate(templateHtml, user, !!photoDataUrl);
-
-    // 6) Insert (message vs. appointment)
-    if (Office.context.mailbox.item.itemType === "appointment") {
-      // OWA appointments don't support setSignatureAsync
-      await set_body_for_appointment(finalHtml, photoDataUrl);
-    } else {
-      await set_signature_for_message(finalHtml, photoDataUrl);
-    }
-  } catch (e) {
-    // Minimal compliance fallback: append a small text footer on send
-    try {
-      Office.context.mailbox.item.body.appendOnSendAsync(
-        "\n--\nExample Institute | www.example.edu",
-        () => {}
-      );
-    } catch (_) {}
-  } finally {
-    // Always complete the event so Outlook can proceed
-    eventObj.completed();
-  }
-}
-
-// ---------- Helpers ----------
-
-async function graphJson(url, accessToken) {
-  const r = await fetch(url, { headers: { Authorization: `Bearer ${accessToken}` } });
-  if (!r.ok) throw new Error(`Graph ${r.status}: ${await r.text()}`);
-  return await r.json();
-}
-
-async function tryGetPhotoBase64(accessToken) {
-  try {
-    const r = await fetch("https://graph.microsoft.com/v1.0/me/photo/$value", {
-      headers: { Authorization: `Bearer ${accessToken}` }
-    });
-    if (!r.ok) return null;
-    const buf = await r.arrayBuffer();
-    const base64 = arrayBufferToBase64(buf);
-    return `data:image/jpeg;base64,${base64}`;
-  } catch {
-    return null;
-  }
-}
-
-function arrayBufferToBase64(buffer) {
-  let binary = "";
-  const bytes = new Uint8Array(buffer);
-  for (let i = 0; i < bytes.byteLength; i++) binary += String.fromCharCode(bytes[i]);
-  return btoa(binary);
-}
-
-function buildHtmlFromTemplate(tpl, user, hasPhoto) {
-  const displayName = safe(user.displayName);
-  const jobTitle    = safe(user.jobTitle);
-  const email       = safe(user.mail);
-  const company     = safe(user.companyName);
-  const dept        = safe(user.department || "");
-  const mobile      = user.mobilePhone || (Array.isArray(user.businessPhones) ? user.businessPhones[0] : "");
-  const office      = user.officeLocation || "";
-
-  // Optional lines (omitted if empty)
-  const JobTitleLine = jobTitle ? `<div>${jobTitle}</div>` : "";
-  const CompanyLine  = company ? `<div>${company}</div>` : "";
-  const MobileLine   = mobile  ? `M: ${safe(mobile)} · ` : "";
-  const OfficeLine   = office  ? `<div style="margin-top:6px">Office: ${safe(office)}</div>` : "";
-
-  // If photo is available, we insert an <img> that references the inline CID we will attach
-  const PhotoImg = hasPhoto
-    ? `<img src="cid:userphoto.jpg" alt="" style="max-width:96px;border-radius:4px">`
-    : "";
-
-  return tpl
-    .replaceAll("[[DisplayName]]", displayName)
-    .replaceAll("[[Email]]",      email)
-    .replaceAll("[[JobTitleLine]]", JobTitleLine)
-    .replaceAll("[[CompanyLine]]",  CompanyLine)
-    .replaceAll("[[MobileLine]]",   MobileLine)
-    .replaceAll("[[OfficeLine]]",   OfficeLine)
-    .replaceAll("[[Department]]",   dept)
-    .replaceAll("[[PhotoImg]]",     PhotoImg);
-}
-
-async function set_signature_for_message(html, photoDataUrl) {
-  // Attach inline photo (CID) if present
-  if (photoDataUrl) {
-    const base64 = photoDataUrl.split(",")[1];
-    await new Promise((resolve, reject) => {
-      Office.context.mailbox.item.addFileAttachmentFromBase64Async(
-        base64,
-        "userphoto.jpg",
-        { isInline: true },
-        (r) => (r.status === Office.AsyncResultStatus.Succeeded ? resolve() : reject(r.error))
-      );
-    });
-  }
-
-  // Insert/replace signature
-  await new Promise((resolve, reject) => {
-    Office.context.mailbox.item.setSignatureAsync(
-      html,
-      { coercionType: "html" },
-      (r) => (r.status === Office.AsyncResultStatus.Succeeded ? resolve() : reject(r.error))
-    );
-  });
-}
-
-async function set_body_for_appointment(html, photoDataUrl) {
-  // Attach inline photo (CID) if present
-  if (photoDataUrl) {
-    const base64 = photoDataUrl.split(",")[1];
-    await new Promise((resolve, reject) => {
-      Office.context.mailbox.item.addFileAttachmentFromBase64Async(
-        base64,
-        "userphoto.jpg",
-        { isInline: true },
-        (r) => (r.status === Office.AsyncResultStatus.Succeeded ? resolve() : reject(r.error))
-      );
-    });
-  }
-
-  // Write HTML into the appointment body
-  await new Promise((resolve, reject) => {
-    Office.context.mailbox.item.body.setAsync(
-      "<br/><br/>" + html,
-      { coercionType: "html" },
-      (r) => (r.status === Office.AsyncResultStatus.Succeeded ? resolve() : reject(r.error))
-    );
-  });
-}
-
-function safe(s) {
-  return (s ?? "").toString().replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;" }[c]));
-}
-
-// Ensure the function is globally visible for the LaunchEvent handler name
-if (typeof window !== "undefined") window.insert_auto_signature = insert_auto_signature;
-``
+<table style="font:14px/20px Segoe UI,Arial,sans-serif;color:#222">
+  <tr>
+    <td style="padding-right:12px;vertical-align:top;">[[PhotoImg]]</td>
+    <td>
+      <div style="font-weight:600;font-size:16px">[[DisplayName]]</div>
+      [[JobTitleLine]]
+      [[CompanyLine]]
+      <div style="margin-top:6px">
+        [[MobileLine]]E: mailto:[[Email]][[Email]]</a>
+      </div>
+      [[OfficeLine]]
+      <div style="margin-top:8px">
+        https://www.example.eduwww.example.edu</a>
+      </div>
+    </td>
+  </tr>
+  <tr>
+    <td colspan="2" style="padding-top:8px;color:#666;font-size:12px">
+      This message may contain confidential information intended only for the recipient.
+    </td>
+  </tr>
+</table>
